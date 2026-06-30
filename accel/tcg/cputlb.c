@@ -408,6 +408,185 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
     }
 }
 
+/*
+ * PGCL #143 over-flush probe: when env PGCL_OVERFLUSH is set, escalate every
+ * guest page/range TLB flush to a FULL flush.  If the bug is the kernel failing
+ * to invalidate a cluster's sibling sub-PTEs (leaving stale softmmu-TLB
+ * entries), this papers over exactly that gap and the repro goes clean ->
+ * confirms a TLB-flush gap.  Toggle without rebuilding via the env var.
+ */
+static bool pgcl_overflush_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        v = !!getenv("PGCL_OVERFLUSH");
+        if (v)
+            fprintf(stderr, "PGCL143: over-flush ACTIVE\n");
+    }
+    return v;
+}
+
+/*
+ * PGCL #143 TLB-scan catcher: record per-frame the last USER (cpu,vaddr) that
+ * filled a softmmu-TLB entry for it; when the guest kernel signals a page FREE
+ * (magic cpuid), verify that USER TLB entry is still live and still maps the
+ * frame being freed.  A live USER mapping (present-dangler OR stale TLB) to a
+ * frame the kernel is freeing == the #143 use-after-free, caught at the instant
+ * of free with cpu+vaddr.  Records actually-accessed mappings, so it sidesteps
+ * the page-table-walk "churn" problem.  Armed by env PGCL_TLBSCAN.  x86 USER
+ * mmu indices = 2 (USER64) / 3 (USER32).
+ */
+#define PGCL_TS_NFRAMES (2ULL << 20)        /* 8G / 4K */
+static uint64_t *pgcl_ts_own;               /* vaddr_page | cpu<<1 | valid */
+static unsigned long pgcl_ts_hits;
+static unsigned long pgcl_ts_alloc_hits;
+static int pgcl_ts_armed = -1;
+
+static int pgcl_ts_on(void)
+{
+    if (pgcl_ts_armed < 0) {
+        pgcl_ts_armed = getenv("PGCL_TLBSCAN") ? 1 : 0;
+        if (pgcl_ts_armed) {
+            pgcl_ts_own = g_malloc0(PGCL_TS_NFRAMES * sizeof(uint64_t));
+            fprintf(stderr, "PGCL143: TLB-scan catcher ACTIVE\n");
+        }
+    }
+    return pgcl_ts_armed;
+}
+
+static void pgcl_ts_record(CPUState *cpu, vaddr addr, hwaddr phys)
+{
+    uint64_t frame = phys >> TARGET_PAGE_BITS;
+    if (!pgcl_ts_on() || !pgcl_ts_own || frame >= PGCL_TS_NFRAMES) {
+        return;
+    }
+    pgcl_ts_own[frame] = (addr & TARGET_PAGE_MASK) |
+                         ((uint64_t)cpu->cpu_index << 1) | 1;
+}
+
+int pgcl_ts_on_free(uint64_t base, uint64_t count);
+int pgcl_ts_on_free(uint64_t base, uint64_t count)
+{
+    uint64_t f;
+    int caught = 0;
+    if (!pgcl_ts_on() || !pgcl_ts_own) {
+        return 0;
+    }
+    for (f = base; f < base + count && f < PGCL_TS_NFRAMES; f++) {
+        uint64_t own = pgcl_ts_own[f];
+        CPUState *cpu;
+        CPUTLBEntry *te;
+        CPUTLBEntryFull *full;
+        uintptr_t idx;
+        vaddr va;
+        int ci;
+
+        if (!(own & 1)) {
+            continue;
+        }
+        va = own & TARGET_PAGE_MASK;
+        ci = (own >> 1) & 0x7ff;
+        cpu = qemu_get_cpu(ci);
+        if (!cpu || !cpu->neg.tlb.f[2].table) {
+            continue;
+        }
+        idx = (va >> TARGET_PAGE_BITS) &
+              (cpu->neg.tlb.f[2].mask >> CPU_TLB_ENTRY_BITS);
+        te = &cpu->neg.tlb.f[2].table[idx];
+        if ((te->addr_read & TLB_INVALID_MASK) ||
+            (te->addr_read & TARGET_PAGE_MASK) != (va & TARGET_PAGE_MASK)) {
+            continue;                       /* evicted/replaced: not live */
+        }
+        full = &cpu->neg.tlb.d[2].fulltlb[idx];
+        if ((full->phys_addr >> TARGET_PAGE_BITS) != f) {
+            continue;
+        }
+        caught++;
+        if (pgcl_ts_hits < 64) {
+            /* Distinguish present-dangler (PTE still maps f) from stale-TLB
+             * (PTE cleared, TLB not flushed): walk cpu ci's CURRENT page table. */
+            hwaddr pp = cpu_get_phys_page_debug(cpu, va);
+            int ptemap = (pp != (hwaddr)-1) &&
+                         ((pp >> TARGET_PAGE_BITS) == f);
+            pgcl_ts_hits++;
+            fprintf(stderr,
+                "PGCL143tlbscan #%lu: FREE-WHILE-USER-MAPPED frame=0x%" PRIx64
+                " live USER tlb cpu=%d va=0x%" PRIx64 " writable=%d"
+                " pte_maps_frame=%d\n",
+                pgcl_ts_hits, f, ci, (uint64_t)va,
+                !(te->addr_write & TLB_INVALID_MASK), ptemap);
+        }
+    }
+    return caught;
+}
+
+int pgcl_ts_on_alloc(uint64_t base, uint64_t count);
+int pgcl_ts_on_alloc(uint64_t base, uint64_t count)
+{
+    uint64_t f;
+    int caught = 0;
+    if (!pgcl_ts_own) {
+        return 0;
+    }
+    /*
+     * #143 SMOKING GUN: a frame handed to a NEW owner (alloc) while a USER TLB
+     * entry from the PREVIOUS owner is STILL LIVE mapping it.  Unlike the free
+     * catch (benign if a flush lands before reuse), this is the corruption
+     * window itself: the stale entry survived free->realloc with no flush, so
+     * the old VA now reads/writes the new owner's page.  Verify against the
+     * actual current TLB (same liveness test as pgcl_ts_on_free), then clear.
+     */
+    for (f = base; f < base + count && f < PGCL_TS_NFRAMES; f++) {
+        uint64_t own = pgcl_ts_own[f];
+        CPUState *cpu;
+        CPUTLBEntry *te;
+        CPUTLBEntryFull *full;
+        uintptr_t idx;
+        vaddr va;
+        int ci;
+
+        if (!(own & 1)) {
+            continue;
+        }
+        va = own & TARGET_PAGE_MASK;
+        ci = (own >> 1) & 0x7ff;
+        cpu = qemu_get_cpu(ci);
+        if (!cpu || !cpu->neg.tlb.f[2].table) {
+            pgcl_ts_own[f] = 0;
+            continue;
+        }
+        idx = (va >> TARGET_PAGE_BITS) &
+              (cpu->neg.tlb.f[2].mask >> CPU_TLB_ENTRY_BITS);
+        te = &cpu->neg.tlb.f[2].table[idx];
+        if ((te->addr_read & TLB_INVALID_MASK) ||
+            (te->addr_read & TARGET_PAGE_MASK) != (va & TARGET_PAGE_MASK)) {
+            pgcl_ts_own[f] = 0;             /* evicted/replaced: not live */
+            continue;
+        }
+        full = &cpu->neg.tlb.d[2].fulltlb[idx];
+        if ((full->phys_addr >> TARGET_PAGE_BITS) != f) {
+            pgcl_ts_own[f] = 0;
+            continue;
+        }
+        /* Live USER TLB entry into a frame being re-allocated == corruption. */
+        caught++;
+        if (pgcl_ts_alloc_hits < 64) {
+            hwaddr pp = cpu_get_phys_page_debug(cpu, va);
+            int ptemap = (pp != (hwaddr)-1) &&
+                         ((pp >> TARGET_PAGE_BITS) == f);
+            pgcl_ts_alloc_hits++;
+            fprintf(stderr,
+                "PGCL143tlbscan ALLOC #%lu: ALLOC-INTO-STALE-MAPPED frame=0x%"
+                PRIx64 " live USER tlb cpu=%d va=0x%" PRIx64 " writable=%d"
+                " pte_maps_frame=%d\n",
+                pgcl_ts_alloc_hits, f, ci, (uint64_t)va,
+                !(te->addr_write & TLB_INVALID_MASK), ptemap);
+        }
+        pgcl_ts_own[f] = 0;
+    }
+    return caught;
+}
+
 void tlb_flush_by_mmuidx(CPUState *cpu, uint16_t idxmap)
 {
     tlb_debug("mmu_idx: 0x%" PRIx16 "\n", idxmap);
@@ -601,6 +780,7 @@ static void tlb_flush_page_by_mmuidx_async_2(CPUState *cpu,
 
 void tlb_flush_page_by_mmuidx(CPUState *cpu, vaddr addr, uint16_t idxmap)
 {
+    if (pgcl_overflush_on()) { tlb_flush(cpu); return; }
     tlb_debug("addr: %016" VADDR_PRIx " mmu_idx:%" PRIx16 "\n", addr, idxmap);
 
     assert_cpu_is_self(cpu);
@@ -620,6 +800,7 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
                                               vaddr addr,
                                               uint16_t idxmap)
 {
+    if (pgcl_overflush_on()) { tlb_flush_all_cpus_synced(src_cpu); return; }
     tlb_debug("addr: %016" VADDR_PRIx " mmu_idx:%"PRIx16"\n", addr, idxmap);
 
     /* This should already be page aligned */
@@ -771,6 +952,7 @@ void tlb_flush_range_by_mmuidx(CPUState *cpu, vaddr addr,
 {
     TLBFlushRangeData d;
 
+    if (pgcl_overflush_on()) { tlb_flush(cpu); return; }
     assert_cpu_is_self(cpu);
 
     /* If no page bits are significant, this devolves to tlb_flush. */
@@ -810,6 +992,8 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
 {
     TLBFlushRangeData d, *p;
     CPUState *dst_cpu;
+
+    if (pgcl_overflush_on()) { tlb_flush_all_cpus_synced(src_cpu); return; }
 
     /* If no page bits are significant, this devolves to tlb_flush. */
     if (bits < TARGET_PAGE_BITS) {
@@ -1157,6 +1341,11 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     full = &desc->fulltlb[index];
     full->xlat_section = iotlb - addr_page;
     full->phys_addr = paddr_page;
+
+    /* #143 TLB-scan: record USER (x86 idx 2=USER64 / 3=USER32) fills. */
+    if (mmu_idx == 2 || mmu_idx == 3) {
+        pgcl_ts_record(cpu, addr, paddr_page);
+    }
 
     /* Now calculate the new entry */
     tn.addend = addend - addr_page;
@@ -1810,6 +1999,212 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
  * Probe for an atomic operation.  Do not allow unaligned operations,
  * or io operations to proceed.  Return the host address.
  */
+/*
+ * #143 per-write history: every guest atomic RMW funnels through
+ * atomic_mmu_lookup; when the target is a struct page's _refcount(off 52) or
+ * _mapcount(off 48) field in the vmemmap, record (value-before, cpu, guest RIP)
+ * into a per-cluster ring -> the "unwindable history" of every refcount/mapcount
+ * change with the kernel code that made it.  Dumped at free of an interesting
+ * (multi-ref) cluster.  Armed by env PGCL_RCHIST.  cputlb.c is target-agnostic,
+ * so the guest PC comes from cpu->cc->get_pc().  Run guest -cpu max,la57=off.
+ */
+#define PGCL_RC_VMEMMAP   0xffffea0000000000ULL
+#define PGCL_RC_PGSIZE    64
+#define PGCL_RC_MMUSHIFT  4
+#define PGCL_RC_NCLUSTER  (1u << (31 - 16))     /* 2G / 64K */
+#define PGCL_RC_K         24
+/* val = the field being written (value BEFORE the RMW); sib = the SIBLING count
+ * sampled at the same instant (mapcount when val is refcount, and vice versa) so
+ * each event exposes the rc-vs-mc invariant -> "refcount hit 0 while mc>=0" =
+ * page freed while still mapped = the #143 bug, visible directly in the dump. */
+struct pgcl_rcev { uint64_t rip; int32_t val; int32_t sib; uint16_t cpu; uint16_t off; };
+struct pgcl_rcc { uint8_t head; uint8_t maxrc; struct pgcl_rcev e[PGCL_RC_K]; };
+static struct pgcl_rcc *pgcl_rc;
+static int pgcl_rc_armed = -1;
+
+/* #143 DEEP HISTORY: a big global ring of EVERY refcount/mapcount write plus
+ * every free/alloc event, so the symptom (a premature free / corruption) can be
+ * rewound OFFLINE to the causal operation -- no perturbing online walk.  One
+ * qatomic fetch-inc yields a unique seq AND ring slot; the ring overwrites the
+ * oldest.  Sized by PGCL_HISTGB (GiB, off if unset); dumped to PGCL_HISTFILE
+ * (default rmap-ab/pgcl-hist.bin) once at exit (no per-event disk I/O). */
+struct pgcl_hev {
+    uint64_t seq;
+    uint64_t rip;
+    uint32_t frame;     /* cpfn (rc/mc write) or base cpfn (free/alloc) */
+    int32_t  a;         /* writes: refcount-before; free/alloc: 4K-frame count */
+    int32_t  b;         /* writes: mapcount-before; free/alloc: 0 */
+    uint8_t  kind;      /* 0=rc write 1=mc write 2=free 3=alloc 4=nonatomic */
+    uint8_t  cpu;
+    uint8_t  off;       /* 48 (mc) or 52 (rc) */
+    uint8_t  pad;
+};
+static struct pgcl_hev *pgcl_hist;
+static unsigned long pgcl_hist_n;          /* ring capacity (entries) */
+static unsigned long pgcl_hist_head;       /* atomic global counter == seq */
+
+void pgcl_hist_put(uint8_t kind, uint32_t frame, int32_t a, int32_t b,
+                   uint64_t rip, uint8_t cpu, uint8_t off);
+void pgcl_hist_put(uint8_t kind, uint32_t frame, int32_t a, int32_t b,
+                   uint64_t rip, uint8_t cpu, uint8_t off)
+{
+    unsigned long i;
+    struct pgcl_hev *e;
+    if (!pgcl_hist) {
+        return;
+    }
+    i = qatomic_fetch_inc(&pgcl_hist_head);
+    e = &pgcl_hist[i % pgcl_hist_n];
+    e->seq = i; e->rip = rip; e->frame = frame; e->a = a; e->b = b;
+    e->kind = kind; e->cpu = cpu; e->off = off; e->pad = 0;
+}
+
+static void pgcl_hist_dump(void)
+{
+    const char *path = getenv("PGCL_HISTFILE");
+    uint64_t hdr[4];
+    FILE *f;
+    if (!pgcl_hist) {
+        return;
+    }
+    if (!path) {
+        path = "/home/nyc/src/pgcl/rmap-ab/pgcl-hist.bin";
+    }
+    f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "PGCL143hist: dump open FAIL %s\n", path);
+        return;
+    }
+    /* slots 0..min(head,n)-1 cover all valid entries (not-wrapped: prefix;
+     * wrapped: all n) -- avoids writing GiB of unused zeros for short runs. */
+    unsigned long ndump = pgcl_hist_head < pgcl_hist_n
+                        ? pgcl_hist_head : pgcl_hist_n;
+    hdr[0] = 0x504743484953544cULL;   /* magic "PGCHISTL" */
+    hdr[1] = pgcl_hist_head;          /* total events (>= valid in ring) */
+    hdr[2] = ndump;                   /* entries actually written */
+    hdr[3] = sizeof(struct pgcl_hev);
+    fwrite(hdr, sizeof hdr, 1, f);
+    fwrite(pgcl_hist, sizeof(struct pgcl_hev), ndump, f);
+    fclose(f);
+    fprintf(stderr, "PGCL143hist: dumped %lu/%lu events (ring cap %lu) -> %s\n",
+            ndump, pgcl_hist_head, pgcl_hist_n, path);
+}
+
+static inline void pgcl_rc_record(CPUState *cpu, vaddr addr, void *host,
+                                  uintptr_t retaddr)
+{
+    uint64_t off, cl, rip;
+    struct pgcl_rcc *c;
+    int32_t v, sib;
+
+    if (pgcl_rc_armed < 0) {
+        const char *gb = getenv("PGCL_HISTGB");
+        pgcl_rc_armed = getenv("PGCL_RCHIST") ? 1 : 0;
+        if (pgcl_rc_armed) {
+            pgcl_rc = g_malloc0((size_t)PGCL_RC_NCLUSTER * sizeof(*pgcl_rc));
+            fprintf(stderr, "PGCL143: refcount/mapcount write-history ACTIVE\n");
+        }
+        if (gb) {
+            size_t bytes = (size_t)strtoul(gb, NULL, 10) << 30;
+            pgcl_hist_n = bytes / sizeof(struct pgcl_hev);
+            pgcl_hist = mmap(NULL, pgcl_hist_n * sizeof(struct pgcl_hev),
+                             PROT_READ | PROT_WRITE,
+                             MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+            if (pgcl_hist == MAP_FAILED) {
+                pgcl_hist = NULL;
+                fprintf(stderr, "PGCL143hist: mmap FAIL\n");
+            } else {
+                pgcl_hist_head = 1;     /* seq 0 == unused slot (mmap-zeroed) */
+                atexit(pgcl_hist_dump);
+                fprintf(stderr, "PGCL143hist: deep-history ring %lu entries"
+                        " (%s GiB) ACTIVE\n", pgcl_hist_n, gb);
+            }
+        }
+    }
+    if (pgcl_rc_armed != 1 || addr < PGCL_RC_VMEMMAP) {
+        return;
+    }
+    off = addr - PGCL_RC_VMEMMAP;
+    cl = off / PGCL_RC_PGSIZE;
+    off %= PGCL_RC_PGSIZE;
+    if (cl >= PGCL_RC_NCLUSTER || (off != 48 && off != 52)) {
+        return;
+    }
+    v = *(volatile int32_t *)host;              /* value BEFORE the RMW */
+    /* sibling count at the same instant: rc field is +4 from mc field */
+    sib = (off == 52) ? *(volatile int32_t *)((char *)host - 4)
+                      : *(volatile int32_t *)((char *)host + 4);
+    /* Exact guest PC of the atomic op.  get_pc() alone is the stale TB-start PC;
+     * cpu_restore_state would unwind it but MODIFIES cpu state mid-op (corrupts
+     * the guest).  cpu_unwind_state_data is read-only, but for CF_PCREL TBs (all
+     * kernel code) x86 saves only the LOW page bits in data[0] (pc & ~PAGE_MASK,
+     * see i386_tr_insn_start / x86_restore_state_to_opc).  QEMU splits TBs at
+     * page boundaries, so the current insn shares get_pc()'s 4K page: rebuild the
+     * full PC = (TB-start page base) | (insn page offset). */
+    {
+        uint64_t ud[4] = { 0 };
+        uint64_t pcbase = cpu->cc->get_pc(cpu);
+        if (cpu_unwind_state_data(cpu, retaddr, ud)) {
+            rip = (pcbase & TARGET_PAGE_MASK) | (ud[0] & ~TARGET_PAGE_MASK);
+        } else {
+            rip = pcbase;
+        }
+    }
+    /* deep-history ring: every rc/mc write, BOTH counts before the op + RIP.
+     * (off52 -> v is refcount, sib is mapcount; off48 -> reversed.) */
+    pgcl_hist_put(off == 52 ? 0 : 1, (uint32_t)cl,
+                  off == 52 ? v : sib, off == 52 ? sib : v, rip,
+                  (uint8_t)cpu->cpu_index, (uint8_t)off);
+    c = &pgcl_rc[cl];
+    c->e[c->head].rip = rip;
+    c->e[c->head].val = v;
+    c->e[c->head].sib = sib;
+    c->e[c->head].cpu = cpu->cpu_index;
+    c->e[c->head].off = off;
+    c->head = (c->head + 1) % PGCL_RC_K;
+    if (off == 52 && v > c->maxrc && v < 255) {
+        c->maxrc = v;                           /* track peak refcount = "interesting" */
+    }
+}
+
+/* dump a cluster's refcount/mapcount write history (called at free) */
+int pgcl_rc_dump(uint64_t cpfn, int only_interesting);
+int pgcl_rc_dump(uint64_t cpfn, int only_interesting)
+{
+    struct pgcl_rcc *c;
+    int k;
+
+    if (pgcl_rc_armed != 1 || cpfn >= PGCL_RC_NCLUSTER) {
+        return 0;
+    }
+    c = &pgcl_rc[cpfn];
+    if (only_interesting && c->maxrc < 2) {
+        return 0;                               /* boring once-mapped page */
+    }
+    fprintf(stderr, "PGCL143rchist cpfn=0x%" PRIx64 " maxrc=%d:", cpfn, c->maxrc);
+    for (k = 0; k < PGCL_RC_K; k++) {
+        int idx = (c->head + k) % PGCL_RC_K;
+        struct pgcl_rcev *e = &c->e[idx];
+        int rc, mc, bad;
+        if (!e->rip) {
+            continue;
+        }
+        /* normalize to (rc, mc) regardless of which field this event wrote */
+        rc = (e->off == 52) ? e->val : e->sib;
+        mc = (e->off == 52) ? e->sib : e->val;
+        /* invariant: a mapped page (mc >= 0 => mc+1 mappings) needs rc >= mc+1.
+         * rc <= mc means fewer refs than mappings = lost/early refcount drop. */
+        bad = (mc >= 0 && rc <= mc);
+        fprintf(stderr, " [%s=%d/%s=%d%s cpu%d @%" PRIx64 "]",
+                e->off == 52 ? "rc" : "mc", e->val,
+                e->off == 52 ? "mc" : "rc", e->sib,
+                bad ? "!" : "", e->cpu, e->rip);
+    }
+    fprintf(stderr, "\n");
+    c->maxrc = 0;                               /* reset for the reused frame */
+    return 1;
+}
+
 static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
                                int size, uintptr_t retaddr)
 {
@@ -1910,6 +2305,7 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
                              full->attrs, wp_flags, retaddr);
     }
 
+    pgcl_rc_record(cpu, addr, hostaddr, retaddr);   /* #143 refcount/mapcount write history */
     return hostaddr;
 
  stop_the_world:

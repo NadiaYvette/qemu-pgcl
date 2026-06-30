@@ -7856,6 +7856,99 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
 
     threads_per_pkg = x86_threads_per_pkg(topo_info);
 
+    /* PGCL #143 post-mortem: dump_page() signals (leaf 0x51430004, ebx=4K base)
+     * -> walk every pgd for any present USER PTE still mapping this cluster =
+     * the dangling/stale PTE (the bug), printed with (cr3,va).  Fires at crash. */
+    if (index == 0x51430004u) {
+        extern void pgcl_postmortem_walk(CPUX86State *env, uint64_t base);
+        pgcl_postmortem_walk(env, env->regs[R_EBX]);
+        *eax = *ebx = *ecx = *edx = 0;
+        return;
+    }
+    /* PGCL #143 swap-out conversion log (leaf 0x51430005): ebx=cluster 4K base,
+     * ecx=mm pgd 4K frame, edx=nr_pages|sub_off<<8.  Ring it as kind 8 so the
+     * orphan cluster's conversion coverage can be checked offline. */
+    if (index == 0x51430005u) {
+        extern void pgcl_hist_put(uint8_t, uint32_t, int32_t, int32_t,
+                                  uint64_t, uint8_t, uint8_t);
+        pgcl_hist_put(8, (uint32_t)(env->regs[R_EBX] >> 4),
+                      (int32_t)env->regs[R_ECX], (int32_t)env->regs[R_EDX],
+                      env->eip + env->segs[R_CS].base,
+                      (uint8_t)env_cpu(env)->cpu_index, 0);
+        *eax = *ebx = *ecx = *edx = 0;
+        return;
+    }
+    /* PGCL #143 PTE-install log (leaf 0x51430006): ebx=pfn, ecx=nr, edx=va>>12.
+     * Ring as kind 9 (cluster, nr, va-page, install-site RIP); offline an install
+     * with no matching rc/mc bump is the un-accounted (orphan-creating) one. */
+    if (index == 0x51430006u) {
+        extern void pgcl_hist_put(uint8_t, uint32_t, int32_t, int32_t,
+                                  uint64_t, uint8_t, uint8_t);
+        pgcl_hist_put(9, (uint32_t)(env->regs[R_EBX] >> 4),
+                      (int32_t)env->regs[R_ECX], 0,
+                      0xffffffff00000000ULL | (uint32_t)env->regs[R_EDX],
+                      (uint8_t)env_cpu(env)->cpu_index,
+                      (uint8_t)(env->regs[R_EBX] & 0xf));
+        *eax = *ebx = *ecx = *edx = 0;
+        return;
+    }
+    /* PGCL #143: magic dangling-PTE free/alloc signal from the guest kernel. */
+    if ((index & 0xfffffffeu) == 0x51430000u) {
+        extern void pgcl_dangle_signal(CPUX86State *env, uint64_t base,
+                                       uint64_t count, int freed);
+        extern int pgcl_ts_on_free(uint64_t base, uint64_t count);
+        extern int pgcl_ts_on_alloc(uint64_t base, uint64_t count);
+        pgcl_dangle_signal(env, env->regs[R_EBX], count, index & 1);
+        if (index & 1) {
+            if (pgcl_ts_on_free(env->regs[R_EBX], count) > 0) {
+                /* #143: a catch -> dump the guest kernel stack = the free path */
+                static int sdcap;
+                if (sdcap < 6) {
+                    uint64_t stk[64];
+                    int i;
+                    sdcap++;
+                    if (cpu_memory_rw_debug(env_cpu(env), env->regs[R_ESP],
+                                            stk, sizeof(stk), false) == 0) {
+                        fprintf(stderr, "PGCL143freepath rsp=0x%llx:\n",
+                                (unsigned long long)env->regs[R_ESP]);
+                        for (i = 0; i < 64; i++) {
+                            if (stk[i] >= 0xffffffff81000000ULL &&
+                                stk[i] <  0xffffffff82a00000ULL) {
+                                fprintf(stderr, "  %016llx\n",
+                                        (unsigned long long)stk[i]);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (pgcl_ts_on_alloc(env->regs[R_EBX], count) > 0) {
+                /* #143 SMOKING GUN: stale-mapped frame reused -> dump the
+                 * allocating guest kernel stack = who gets the corrupted page */
+                static int sacap;
+                if (sacap < 6) {
+                    uint64_t stk[64];
+                    int i;
+                    sacap++;
+                    if (cpu_memory_rw_debug(env_cpu(env), env->regs[R_ESP],
+                                            stk, sizeof(stk), false) == 0) {
+                        fprintf(stderr, "PGCL143allocpath rsp=0x%llx:\n",
+                                (unsigned long long)env->regs[R_ESP]);
+                        for (i = 0; i < 64; i++) {
+                            if (stk[i] >= 0xffffffff81000000ULL &&
+                                stk[i] <  0xffffffff82a00000ULL) {
+                                fprintf(stderr, "  %016llx\n",
+                                        (unsigned long long)stk[i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *eax = *ebx = *ecx = *edx = 0;
+        return;
+    }
+
     /* Calculate & apply limits for different index ranges */
     if (index >= 0xC0000000) {
         limit = env->cpuid_xlevel2;
