@@ -1301,7 +1301,7 @@ static bool inverted_slb_lookup(CPURISCVState *env, uint64_t va,
     }
     MemTxResult res;
     MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
-    uint64_t vsid = (va >> 28) & 0xFFFFFFFFFULL;  /* VA[63:28] */
+    uint64_t vsid = (va >> 50) & 0x3FFFULL;  /* VA[63:50], 14-bit segment ID */
     uint64_t asid = get_field(env->satp, SATP64_ASID);
     uint64_t hash = vsid & (INVERTED_SLB_ENTRIES - 1);
 
@@ -1322,8 +1322,8 @@ static bool inverted_slb_lookup(CPURISCVState *env, uint64_t va,
             continue;
         }
 
-        uint64_t entry_vsid = word1 & 0xFFFFFFFFFULL;
-        uint64_t entry_asid = (word1 >> 36) & 0xFFFF;
+        uint64_t entry_vsid = word1 & 0x3FFFULL;           /* bits[13:0]  = VSID */
+        uint64_t entry_asid = (word1 >> 14) & 0xFFFF;       /* bits[29:14] = ASID */
         bool global = (word0 >> SLBE_GLOBAL_SHIFT) & 1;
 
         if (entry_vsid == vsid && (global || entry_asid == asid)) {
