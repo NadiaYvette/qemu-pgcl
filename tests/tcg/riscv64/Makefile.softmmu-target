@@ -40,5 +40,9 @@ EXTRA_RUNS += run-test-invpt
 run-test-invpt: test-invpt
 	$(call run-test, $<, $(QEMU) -cpu rv64,mmu=true,pmp=false $(QEMU_OPTS)$<)
 
+EXTRA_RUNS += run-test-slbmode15
+run-test-slbmode15: test-slbmode15
+	$(call run-test, $<, $(QEMU) -cpu rv64,mmu=true,pmp=false $(QEMU_OPTS)$<)
+
 # We don't currently support the multiarch system tests
 undefine MULTIARCH_TESTS
