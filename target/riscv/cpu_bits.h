@@ -727,6 +727,36 @@ typedef enum {
 #define VM_1_10_INVPT_4     14  /* Custom: inverted page table, W=1 K=256B, 4-partition TLB */
 #define VM_1_10_INVPT_4SLB  15  /* Custom: inverted page table + SLB, W=1 K=256B, 4-partition TLB */
 
+/* Inverted page table constants (Tessera) */
+#define INVERTED_PT_ENTRY_SIZE  16  /* 128-bit entries */
+#define INVERTED_PT_PROBE_MAX   64  /* Max linear probes */
+#define INVERTED_PT_MIN_SIZE    12  /* Min log2 entries (4K entries = 64KB) */
+#define INVERTED_PT_MAX_SIZE    28  /* Max log2 entries (256M entries = 4GB) */
+#define INVERTED_SLB_ENTRIES    256 /* SLB: 256 segment entries */
+
+/* PHIPT entry layout (16 bytes, two 64-bit words):
+ * word 0: PPN[51:0] | size[5:0] | perms[3:0] | global | valid
+ * word 1: sp_vpn[55:0] | asid[15:0] | reserved[7:0]
+ */
+#define IPTE_VALID_MASK    1ULL
+#define IPTE_GLOBAL_SHIFT  1
+#define IPTE_PERMS_SHIFT   2
+#define IPTE_SIZE_SHIFT    6
+#define IPTE_PPN_SHIFT     12
+
+#define IPTE_PPN_MASK      0x000FFFFFFFFFF000ULL
+
+/* SLB entry layout (16 bytes):
+ * word 0: ppn[19:0] | size[3:0] | perms[3:0] | global | valid
+ * word 1: vsid[35:0] | asid[15:0] | reserved[11:0]
+ */
+#define SLBE_VALID_MASK    1ULL
+#define SLBE_GLOBAL_SHIFT  1
+#define SLBE_PERMS_SHIFT   2
+#define SLBE_SIZE_SHIFT    6
+#define SLBE_PPN_SHIFT     10
+#define SLBE_PPN_MASK      0x00000000000FFC00ULL
+
 /* Page table entry (PTE) fields */
 #define PTE_V               0x001 /* Valid */
 #define PTE_R               0x002 /* Read */

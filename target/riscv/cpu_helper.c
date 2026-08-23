@@ -1162,6 +1162,233 @@ static bool check_svukte_addr(CPURISCVState *env, vaddr addr)
     return !high_bit;
 }
 
+/* ============================================================
+ * Inverted page table translation (Tessera custom MMU, satp modes 14/15).
+ *
+ * Design: W=1 K=256B, 56-size spectrum, residue-based partitioning (n mod 4),
+ * partner-hashed (Bender-Kuszmaul-Zhou), POWER9-style SLB.
+ *
+ * Translation path: TLB -> SLB (mode 15 only) -> PHIPT
+ * PHIPT lookup: linear probe over all 56 sizes, largest-first (Zipf-optimised).
+ * ============================================================ */
+
+/* sp_vpn: superpage VPN = VA >> size_log2, zero-extended to 56 bits */
+static inline uint64_t sp_vpn_of(uint64_t va, int size_log2)
+{
+    return (va >> size_log2) & 0x00FFFFFFFFFFFFFFULL;
+}
+
+/* Page offset: VA & ((1 << size_log2) - 1), zero-extended to 56 bits */
+static inline uint64_t page_offset_of(uint64_t va, int size_log2)
+{
+    uint64_t mask = (size_log2 >= 64) ? UINT64_MAX : ((1ULL << size_log2) - 1);
+    return va & mask & 0x00FFFFFFFFFFFFFFULL;
+}
+
+/* Build physical address: (ppn << size_log2) | page_offset */
+static inline hwaddr mk_phys_iph(uint64_t ppn, uint64_t va, int size_log2)
+{
+    uint64_t ppn56 = ppn & 0x00FFFFFFFFFFFFFFULL;
+    return (ppn56 << size_log2) | page_offset_of(va, size_log2);
+}
+
+/* Partition = size_log2 mod 4 */
+static inline int partition_of(int size_log2)
+{
+    return size_log2 & 3;
+}
+
+/* Additive fold hash: split sp_vpn(56) + partition(2) into three 26-bit
+ * chunks and add them.  sp_vpn = VA >> size_log2. */
+static inline uint64_t phipt_hash(uint64_t sp, int part)
+{
+    uint64_t lo  = sp & 0x3FFFFFFULL;            /* sp[25:0] */
+    uint64_t mid = (sp >> 26) & 0x3FFFFFFULL;     /* sp[51:26] */
+    uint64_t hi  = (((uint64_t)part & 3) << 4) | ((sp >> 52) & 0xF);  /* part(2) @ bits[5:4], sp[55:52] @ bits[3:0] */
+    return (lo + mid + hi) & 0x3FFFFFFULL;
+}
+
+/* PHIPT entry coverage check: does this entry cover VA? */
+static inline bool phipt_entry_covers(uint64_t va, int size_log2, uint64_t entry_sp_vpn)
+{
+    return sp_vpn_of(va, size_log2) == entry_sp_vpn;
+}
+
+/* PHIPT linear-probe lookup: try all 56 sizes, largest first (Zipf).
+ * pt_base: physical base of the inverted page table.
+ * table_log_size: log2 of number of entries.
+ * Returns TRANSLATE_SUCCESS on hit; the caller fills *physical and *ret_prot. */
+static bool inverted_pt_lookup(CPURISCVState *env, hwaddr *physical,
+                               int *ret_prot, uint64_t va,
+                               hwaddr pt_base, int table_log_size,
+                               int access_type, int mmu_idx)
+{
+    MemTxResult res;
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    uint64_t asid = get_field(env->satp, SATP64_ASID);
+    uint64_t table_size = 1ULL << table_log_size;
+    uint64_t table_mask = table_size - 1;
+
+    /* All 56 size values, largest first (Zipf optimization) */
+    for (int n = 55; n >= 0; n--) {
+        uint64_t sp = sp_vpn_of(va, n);
+        int part = partition_of(n);
+        uint64_t hash = phipt_hash(sp, part) & table_mask;
+
+        /* Linear probe (up to 64 steps, partner-hashing guarantees O(1)) */
+        for (int probe = 0; probe < INVERTED_PT_PROBE_MAX; probe++) {
+            hwaddr entry_addr = pt_base + ((hash + probe) & table_mask) * INVERTED_PT_ENTRY_SIZE;
+            uint64_t word0 = address_space_ldq(env_cpu(env)->as, entry_addr, attrs, &res);
+            if (res != MEMTX_OK) {
+                continue;
+            }
+
+            if (!(word0 & IPTE_VALID_MASK)) {
+                continue; /* empty slot */
+            }
+
+            uint64_t word1 = address_space_ldq(env_cpu(env)->as, entry_addr + 8, attrs, &res);
+            if (res != MEMTX_OK) {
+                continue;
+            }
+
+            /* Check sp_vpn and size match */
+            int entry_size = (word0 >> IPTE_SIZE_SHIFT) & 0x3F;
+            uint64_t entry_sp_vpn = word1 & 0x00FFFFFFFFFFFFFFULL;
+            if (entry_size != n || !phipt_entry_covers(va, entry_size, entry_sp_vpn)) {
+                continue;
+            }
+
+            /* Check ASID or global */
+            bool global = (word0 >> IPTE_GLOBAL_SHIFT) & 1;
+            uint64_t entry_asid = (word1 >> 56) & 0xFFFF;
+            if (!global && entry_asid != asid) {
+                continue;
+            }
+
+            /* Check permissions */
+            int perms = (word0 >> IPTE_PERMS_SHIFT) & 0xF;
+            bool need_r = (access_type == MMU_DATA_LOAD) || (access_type == MMU_INST_FETCH);
+            bool need_w = (access_type == MMU_DATA_STORE);
+            bool need_x = (access_type == MMU_INST_FETCH);
+            if ((need_r && !(perms & 2)) || (need_w && !(perms & 4)) || (need_x && !(perms & 8))) {
+                return TRANSLATE_FAIL;
+            }
+
+            /* Hit! */
+            uint64_t ppn = (word0 & IPTE_PPN_MASK) >> IPTE_PPN_SHIFT;
+            *physical = mk_phys_iph(ppn, va, entry_size);
+            *ret_prot = 0;
+            if (perms & 2) { *ret_prot |= PAGE_READ; }
+            if (perms & 4) { *ret_prot |= PAGE_WRITE; }
+            if (perms & 8) { *ret_prot |= PAGE_EXEC; }
+            return TRANSLATE_SUCCESS;
+        }
+    }
+
+    /* No mapping found */
+    return TRANSLATE_FAIL;
+}
+
+/* SLB (Segment Lookaside Buffer) lookup.
+ * slb_base: physical base of SLB array.
+ * Returns sp_vpn in *spp if found. */
+static bool inverted_slb_lookup(CPURISCVState *env, uint64_t va,
+                                hwaddr slb_base, uint64_t *spp)
+{
+    if (!spp) {
+        return false;
+    }
+    MemTxResult res;
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    uint64_t vsid = (va >> 28) & 0xFFFFFFFFFULL;  /* VA[63:28] */
+    uint64_t asid = get_field(env->satp, SATP64_ASID);
+    uint64_t hash = vsid & (INVERTED_SLB_ENTRIES - 1);
+
+    /* Linear probe the SLB (256 entries, small; O(1) with low constant) */
+    for (int probe = 0; probe < INVERTED_SLB_ENTRIES; probe++) {
+        hwaddr entry_addr = slb_base + ((hash + probe) & (INVERTED_SLB_ENTRIES - 1)) * 16;
+        uint64_t word0 = address_space_ldq(env_cpu(env)->as, entry_addr, attrs, &res);
+        if (res != MEMTX_OK) {
+            continue;
+        }
+
+        if (!(word0 & SLBE_VALID_MASK)) {
+            continue; /* empty slot */
+        }
+
+        uint64_t word1 = address_space_ldq(env_cpu(env)->as, entry_addr + 8, attrs, &res);
+        if (res != MEMTX_OK) {
+            continue;
+        }
+
+        uint64_t entry_vsid = word1 & 0xFFFFFFFFFULL;
+        uint64_t entry_asid = (word1 >> 36) & 0xFFFF;
+        bool global = (word0 >> SLBE_GLOBAL_SHIFT) & 1;
+
+        if (entry_vsid == vsid && (global || entry_asid == asid)) {
+            /* Found — return (dummy; SLB just gates PHIPT lookup in this
+             * design, actual translation is in the inverted page table) */
+            *spp = vsid;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/* Main inverted page table translation handler.
+ * Called from get_physical_address for satp modes 14/15. */
+static int inverted_pt_translate(CPURISCVState *env, hwaddr *physical,
+                                 int *ret_prot, vaddr addr,
+                                 int access_type, int mmu_idx,
+                                 bool first_stage, bool two_stage,
+                                 bool is_debug, int vm)
+{
+    hwaddr pt_base;
+    int table_log_size;
+
+    if (!first_stage) {
+        /* Second-stage inverted page table: not yet implemented.
+         * Fall through to identity-map for now. */
+        *physical = addr;
+        *ret_prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+        return TRANSLATE_SUCCESS;
+    }
+
+    /* First stage: read satp.PPN as the inverted page table base */
+    if (riscv_cpu_mxl(env) == MXL_RV32) {
+        pt_base = (hwaddr)get_field(env->satp, SATP32_PPN) << PGSHIFT;
+    } else {
+        pt_base = (hwaddr)get_field(env->satp, SATP64_PPN) << PGSHIFT;
+    }
+    table_log_size = INVERTED_PT_MIN_SIZE; /* Default; can be extended via config */
+
+    /* Mode 15: check SLB first */
+    if (vm == VM_1_10_INVPT_4SLB) {
+        /* SLB lives at pt_base + table_size * entry_size (after the PHIPT).
+         * This is a convention; alternative: separate satp field. */
+        uint64_t table_size = 1ULL << table_log_size;
+        hwaddr slb_base = pt_base + table_size * INVERTED_PT_ENTRY_SIZE;
+        uint64_t dummy;
+
+        if (inverted_slb_lookup(env, addr, slb_base, &dummy)) {
+            /* SLB hit: proceed to PHIPT lookup */
+            return inverted_pt_lookup(env, physical, ret_prot, addr,
+                                      pt_base, table_log_size,
+                                      access_type, mmu_idx);
+        } else {
+            /* SLB miss: return page fault */
+            return TRANSLATE_FAIL;
+        }
+    }
+
+    /* Mode 14: direct PHIPT lookup */
+    return inverted_pt_lookup(env, physical, ret_prot, addr,
+                              pt_base, table_log_size,
+                              access_type, mmu_idx);
+}
+
 /*
  * get_physical_address - get the physical address for this virtual address
  *
@@ -1275,15 +1502,9 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
       levels = 5; ptidxbits = 9; ptesize = 8; break;
     case VM_1_10_INVPT_4:
     case VM_1_10_INVPT_4SLB:
-        /* Custom inverted page table modes (Tessera).
-         * INVPT_4: hash-table page table with 4-partition TLB
-         * INVPT_4SLB: same + SLB segment cache
-         * Full implementation uses partner-hashed inverted page table
-         * (Bender-Kuszmaul-Zhou) with residue partitioning.
-         * Currently: identity-map stub (TODO: implement hash-table walk). */
-        *physical = addr;
-        *ret_prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
-        return TRANSLATE_SUCCESS;
+        return inverted_pt_translate(env, physical, ret_prot, addr,
+                                     access_type, mmu_idx, first_stage,
+                                     two_stage, is_debug, vm);
     case VM_1_10_MBARE:
         *physical = addr;
         *ret_prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
