@@ -1925,6 +1925,12 @@ static bool validate_vm(CPURISCVState *env, target_ulong vm)
     int satp_mode_supported_max = cpu->cfg.max_satp_mode;
     const bool *valid_vm = rv32 ? valid_vm_1_10_32 : valid_vm_1_10_64;
 
+    /* Custom: modes 14-15 (inverted page table) are always allowed as
+     * experimental extensions, regardless of max_satp_mode. */
+    if (!rv32 && (vm == VM_1_10_INVPT_4 || vm == VM_1_10_INVPT_4SLB)) {
+        return valid_vm[vm];
+    }
+
     assert(satp_mode_supported_max >= 0);
     return vm <= satp_mode_supported_max && valid_vm[vm];
 }
