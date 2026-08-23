@@ -715,13 +715,17 @@ typedef enum {
 #define MNSTATUS_MNPELP     0x00000200
 #define MNSTATUS_MNPP       0x00001800
 
-/* VM modes (satp.mode) privileged ISA 1.10 */
+/* VM modes (satp.mode) privileged ISA 1.10
+ * Modes 14-15 are custom: inverted page table with SLB (Tessera)
+ */
 #define VM_1_10_MBARE       0
 #define VM_1_10_SV32        1
 #define VM_1_10_SV39        8
 #define VM_1_10_SV48        9
 #define VM_1_10_SV57        10
 #define VM_1_10_SV64        11
+#define VM_1_10_INVPT_4     14  /* Custom: inverted page table, W=1 K=256B, 4-partition TLB */
+#define VM_1_10_INVPT_4SLB  15  /* Custom: inverted page table + SLB, W=1 K=256B, 4-partition TLB */
 
 /* Page table entry (PTE) fields */
 #define PTE_V               0x001 /* Valid */

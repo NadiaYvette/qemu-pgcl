@@ -410,14 +410,17 @@ static uint8_t satp_mode_from_str(const char *satp_mode_str)
 
     if (!strncmp(satp_mode_str, "sv48", 4)) {
         return VM_1_10_SV48;
-    }
-
-    if (!strncmp(satp_mode_str, "sv57", 4)) {
+    }    if (!strncmp(satp_mode_str, "sv57", 4)) {
         return VM_1_10_SV57;
     }
-
     if (!strncmp(satp_mode_str, "sv64", 4)) {
         return VM_1_10_SV64;
+    }
+    if (!strncmp(satp_mode_str, "invpt4", 6)) {
+        return VM_1_10_INVPT_4;
+    }
+    if (!strncmp(satp_mode_str, "invpt4slb", 9)) {
+        return VM_1_10_INVPT_4SLB;
     }
 
     g_assert_not_reached();
@@ -459,6 +462,10 @@ const char *satp_mode_str(uint8_t satp_mode, bool is_32_bit)
             return "sv48";
         case VM_1_10_SV39:
             return "sv39";
+        case VM_1_10_INVPT_4:
+            return "invpt4";
+        case VM_1_10_INVPT_4SLB:
+            return "invpt4slb";
         case VM_1_10_MBARE:
             return "none";
         }

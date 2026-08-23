@@ -1273,6 +1273,17 @@ static int get_physical_address(CPURISCVState *env, hwaddr *physical,
       levels = 4; ptidxbits = 9; ptesize = 8; break;
     case VM_1_10_SV57:
       levels = 5; ptidxbits = 9; ptesize = 8; break;
+    case VM_1_10_INVPT_4:
+    case VM_1_10_INVPT_4SLB:
+        /* Custom inverted page table modes (Tessera).
+         * INVPT_4: hash-table page table with 4-partition TLB
+         * INVPT_4SLB: same + SLB segment cache
+         * Full implementation uses partner-hashed inverted page table
+         * (Bender-Kuszmaul-Zhou) with residue partitioning.
+         * Currently: identity-map stub (TODO: implement hash-table walk). */
+        *physical = addr;
+        *ret_prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+        return TRANSLATE_SUCCESS;
     case VM_1_10_MBARE:
         *physical = addr;
         *ret_prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;

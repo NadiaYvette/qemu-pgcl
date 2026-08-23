@@ -1842,7 +1842,9 @@ const bool valid_vm_1_10_64[16] = {
     [VM_1_10_MBARE] = true,
     [VM_1_10_SV39] = true,
     [VM_1_10_SV48] = true,
-    [VM_1_10_SV57] = true
+    [VM_1_10_SV57] = true,
+    [VM_1_10_INVPT_4] = true,    /* Custom: inverted page table */
+    [VM_1_10_INVPT_4SLB] = true  /* Custom: inverted page table + SLB */
 };
 
 /* Machine Information Registers */
